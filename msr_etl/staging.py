@@ -9,7 +9,8 @@ from django.utils import timezone
 from msr_etl.apps import MsrEtlConfig
 from msr_etl.models import MsrEtlSyncUnit
 from msr_etl.sinks import IndividualImportSink, LocationImportSink
-from msr_etl.source_registry import resolve_individual_source, resolve_location_source, location_sink_class, get_connector
+from msr_etl.source_registry import (resolve_individual_source, resolve_location_source,
+                                     location_sink_class, get_connector, individual_sink_class)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,8 @@ def _sync_unit_payload(unit, user):
         sink_cls = _SINKS[unit.kind]
         if unit.kind == MsrEtlSyncUnit.Kind.LOCATION and get_connector(unit.source_type) == "msr_geo_v3":
             sink_cls = location_sink_class(unit.source_type)
+        if unit.kind == MsrEtlSyncUnit.Kind.INDIVIDUAL and sink_cls is IndividualImportSink:
+            sink_cls = individual_sink_class(unit.source_type)
         sink = sink_cls(user, source_type=unit.source_type)
         sink.push(transformed, f"job_{unit.job_uuid}_unit_{unit.id}")
     if unit.kind == MsrEtlSyncUnit.Kind.LOCATION and isinstance(unit.raw_payload, dict) and "locations" in unit.raw_payload:

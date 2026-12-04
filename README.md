@@ -92,6 +92,7 @@ Each entry under `sources` is one `source_type`. Its `connector` picks the code 
 | `display_name` | Name of the programme the source feeds, shown in the frontend's Programme picker and the benefit plan form (e.g. `Rural Micro Enterprise Program (RMEP)`) |
 | `source_name` | Name of the system the data comes from, shown in import messages ("downloaded from Public Works Program (PWP)"); defaults to `display_name` |
 | `kind` | `individual`, `location` or `both` (default): which imports offer this source |
+| `enabled` | `false` turns the source off: it is not offered, its imports and uploads are refused, and for `ubr` the `msrUbr*` queries are refused too. Use it for the default `ubr` source on an instance without MSR |
 | `base_url` | API base URL. For `msr_api`, empty falls back to `https://malawiubr.org/api/v2` |
 | `households_endpoint_path`, `geo_locations_endpoint_path` | Endpoint paths appended to `base_url` |
 | `auth_type` | `noauth`, `basic` or `bearer`, with the matching credential keys; `openimis_jwt` logs in to a remote openIMIS `base_url` via `tokenAuth` with `auth_basic_username`/`auth_basic_password` and sends `Authorization: Bearer` |
@@ -211,6 +212,146 @@ Imports whole households listed by `form_number` in an uploaded file, each fetch
 | `form_number_column` | Column holding the form numbers (default `form_number`) |
 | `form_numbers_per_unit` | Households per staged unit (default 50) |
 | `form_number_delay_seconds` | Pause between MSR requests (default none) |
+
+### Locations from an uploaded list (`excel_locations`)
+
+Imports an instance's locations from a file instead of MSR, e.g. the Urban MEP city councils' lists (City → Constituency → Ward → Neighbourhood). Location imports only.
+
+1. **Upload**: `POST /api/msr_etl/upload/` (multipart: `file`, `source_type`; import rights; `form_number_upload/` takes it too) reads an `.xlsx`, `.xls` or `.csv` and stores its places as an `MsrEtlUpload`. A workbook is read from its `locations` sheet, else its first sheet. The response previews the import against the MIS as it is now: locations, new temporary codes, codes replaced, renames, moves and rejected rows.
+2. **Import**: the Locations import with `filters: {"upload_id": ...}`. The codes are resolved again when the job runs. Units are one level of one top-level location, so each city imports top-down.
+
+One row per lowest-level location, naming every level above it:
+
+`city_code, city_name, constituency_code, constituency_name, ward_code, ward_name, neighbourhood_code, neighbourhood_name`
+
+Names are required; codes may be blank. A column that looks like a misspelt one of these (e.g. `consituency_code`) refuses the file with a "did you mean" hint, because reading past it would drop every code in it; other extra columns are ignored and listed in the upload result as `ignored_columns`.
+
+- A code on any row applies to every row naming that place. Places are matched by name under their parent, ignoring case and extra spaces.
+- A blank city code takes the source's `city_codes` entry, a temporary code.
+- Any other blank code becomes a **temporary code**: the parent's code, `T` and a number (`32501T01`, `32501T01T001`). The location is flagged `json_ext.temporary_code`. Real codes may not contain `T`, so the two never collide. A parent with no number left rejects only the place that needed one.
+- A place already in the MIS keeps its code. **A real code never changes**: a file that gives a place another real code than the MIS has is rejected for that place and everything under it.
+- **A real code given for a place with a temporary code replaces it on the same location**, so whatever points at the location (individuals, households) follows. Temporary codes under it take the new prefix, including places left out of the file. Each replacement is stored in `MsrEtlLocationCodeChange`; `location_file.current_location_code(type, code)` maps an old code to the current one, for records written before the change (the Kobo import, in the next PR, maps submitted codes through it). `location_file.former_location_codes(type, code)` goes the other way, and when enrolment is installed it is registered with `enrolment.locations`, so enrolment's `location_code` conditions also match answers given with a replaced code.
+
+```json
+"council_locations": {
+  "connector": "excel_locations",
+  "display_name": "City council location lists",
+  "kind": "location",
+  "city_codes": {"Zomba": "ZA"},
+  "filter_schema": {"location": [{"name": "upload_id", "label": "Location list (Excel)", "type": "file", "required": true}]}
+}
+```
+
+| Key | Purpose |
+|---|---|
+| `city_codes` | Temporary codes for cities given without one, by name |
+| `location_levels` | The file's levels, top first: `[{"type", "code_column", "name_column", "code_digits"}]`. Defaults to the four above, with 2, 2 and 3 digits below the city |
+
+**Kobo dropdowns**: the MIS is the only source of locations, and a Kobo form's `select_one_from_file` questions get a copy of its lists: `cities.csv` (`name,label`), `wards.csv` (`name,label,city`) and `neighbourhoods.csv` (`name,label,city,ward,location_name`).
+
+- **Automatic**: a Kobo source with `"push_location_choices": true` gets the lists after every location list import, as a `kobo_location_choices_push` job.
+  - A file whose content Kobo already has is left alone. A changed one replaces the form's media file of that name, and the form is redeployed so it serves the new list. The redeploy keeps the form as it is: a form closed to submissions stays closed.
+  - A form with changes that aren't deployed yet is not redeployed, because a redeploy would publish those changes too. The job ends partial and says so; redeploy the form in Kobo.
+  - An hourly check pushes again to a form that is behind the lists, e.g. if Kobo was unreachable after an import.
+  - `location_choice_cities` limits a form to some cities (default: all).
+  - Replacing media and redeploying needs edit rights on the form. `location_choices_auth_token` gives the push its own token, so the import's `auth_token` can stay read-only; without it the push uses `auth_token`.
+- **By hand**: `python manage.py export_kobo_location_choices --push <source_type>` does the same now. `--out <dir> [--cities <code> ...]` only writes the files.
+
+### Applications from a Kobo form (`kobo`)
+
+Imports the submissions of one KoboToolbox form as Individuals, e.g. Urban MEP applications. Individual imports only.
+
+- **What a run takes**: the submissions Kobo has and the MIS hasn't stored (compared by Kobo `_id`, listed ids-only), plus stored ones still `RECEIVED`, i.e. an earlier run failed on them. So nothing is skipped for good: a page that fails is fetched by the next run. Units are up to `page_size` submissions.
+- **Kept for good**: every submission pulled is stored in `KoboSubmission` with its raw answers, its outcome and the Individual it created, updated or was held from.
+- **Answers**: each answer goes under its field name without the group path (`applicant/first_name` → `first_name`). The national ID is upper-cased without spaces, `location_code` is mapped through `current_location_code()` and given the MIS name, and `kobo_uuid` and `submission_time` are added. A submission without a national ID, name or date of birth, or with a location the MIS doesn't have, is not imported; its `KoboSubmission` says why.
+- **Only declared answers are imported**: the individual import refuses columns its `individual_schema` doesn't declare, so other answers stay on the `KoboSubmission` only. The sink refuses to start if a match field isn't in the schema, since then every repeat application would be held.
+- **Matching, on national ID within the source** (`lookup_field`):
+  - not in the MIS: a new Individual;
+  - in the MIS with the same `match_fields` (default first name, surname, date of birth and sex; case and extra spaces ignored): the record is updated;
+  - in the MIS with any of them different: **held**, with the differences, and the record is left as it is.
+  Applications with the same national ID in one run are handled in order, so a repeat is compared with the record the first one created.
+- **One run at a time** per source: the schedule, the webhook and Pull Data all start runs through a lock (`MsrEtlSourceRun`), so two runs can't create the same applicant twice. A run not heard from for `kobo_run_stale_minutes` (module setting, default 30) no longer holds it, so a dead worker doesn't block the source.
+- **When it runs**: every `kobo_import_interval_minutes` (module setting, default 15; `"scheduled": false` turns it off for a source), on Pull Data, and when Kobo calls `POST /api/msr_etl/kobo_webhook/<source_type>/` with the `X-Webhook-Secret` header (only the header, so the secret stays out of proxy logs). The webhook only starts a run, and is off without a `webhook_secret`. Scheduled and webhook runs run as `sink_import_username`.
+
+```json
+"kobo": {
+  "connector": "kobo",
+  "display_name": "Urban MEP applications (Kobo)",
+  "kind": "individual",
+  "base_url": "https://<kobo-host>",
+  "asset_uid": "<form uid>",
+  "auth_type": "token",
+  "auth_token": "<read-only API token>",
+  "webhook_secret": "<shared secret>",
+  "page_size": 100,
+  "lookup_field": "json_ext__national_id",
+  "match_fields": ["first_name", "last_name", "dob", "sex"],
+  "filter_schema": {"individual": []}
+}
+```
+
+| Key | Purpose |
+|---|---|
+| `asset_uid` | The Kobo form |
+| `auth_type: token`, `auth_token` | Kobo's `Authorization: Token` |
+| `lookup_field` | The key matching an application to an existing Individual of the source (any source can set one; it falls back to `sink_model_lookup_field`) |
+| `match_fields` | What must also match for a repeat application to update the record |
+| `national_id_field`, `location_field` | The answers holding the national ID and the location code (default `national_id`, `location_code`) |
+| `webhook_secret` | Turns the webhook on |
+
+#### Applicant documents
+
+Kobo is switched off after the application period, so every file applicants attached is copied into the MIS file storage, whatever the submission's outcome (imported, held, no national ID...). Nothing is overwritten or deleted.
+
+- **Register**: when a submission is stored, each of its attachments gets an `ApplicantDocument`: the Kobo reference (form, submission `_id`, attachment `uid`), the question it answers (`question_xpath`; the document type is its field name), file name and type. It is linked to the Individual the submission created, updated or was held from.
+- **Download**: a `kobo_documents_download` job, started after each Kobo import and on each scheduled tick while documents are waiting, fetches every document not stored yet and saves it with Django's `default_storage` under `<kobo_documents_path>/<source>/<kobo _id>/<document type>_<attachment uid>.<ext>`: nothing personal in the path. It records the size and sha256. A file already at that path is never overwritten (the storage picks a new name). A file larger than `kobo_document_max_bytes` (default 100 MB), or with an unexpected attachment uid, is refused. A failed download is retried by the next runs, up to `kobo_document_max_attempts` (default 5). When Kobo itself fails (unreachable, 401/403, 429 or 5xx), the run stops without counting an attempt against any document, so an outage never uses them up. `manage.py kobo_documents_retry [--source kobo]` puts documents that used up their attempts back in the queue with fresh attempts.
+- **Open**: `GET /api/msr_etl/individuals/<individual id>/documents/<document id>/` streams a stored document to a user with the `applicant_document_perms` right (default `953003`; give it to document reviewers only), only if the document belongs to that Individual and the user may see the Individual (its location limits). Otherwise it's 404, whether or not the document exists. PDFs and images open in the browser; other files download. Every opening is logged in `ApplicantDocumentAccess`.
+- **Table**: `GET /api/msr_etl/individuals/<individual id>/documents/<document id>/table/` gives a stored spreadsheet (`.xlsx` or CSV) as its visible sheets' rows of text, so the page can show it as a table. It is read on request with `openpyxl` (through `defusedxml`); the stored file is not changed. Blank rows and columns around the content are dropped, and each sheet is capped at `kobo_table_max_rows` rows and `kobo_table_max_columns` columns (default 1000 and 50; `truncated` says so). Files over `kobo_table_max_bytes` (default 20 MB), and other types, get a 400. The same right and Individual checks apply, and each showing is logged with the `table` disposition.
+- **List**: the `applicantDocuments(individualId)` query gives an Individual's documents with the form's question as label, status, size, and the URL to open each when the user has the right, plus a `tableUrl` for spreadsheets.
+
+#### Reviewing submissions
+
+The `koboSubmissions(sourceType, status, search, first, offset)` query lists Kobo submissions with their outcome, for the **Kobo applications** tab of the MSR ETL page.
+
+- **Right**: `kobo_submission_perms` (default `953004`; give it to reviewers only, as submissions hold personal data). None configured means no access. A submission linked to an Individual is listed only if the user may see that Individual (its location limits); one linked to none (no national ID, invalid) is listed to everyone with the right.
+- **List**: newest first, filtered by outcome (`status`) and `search` (any part of the national ID, or a Kobo id), up to 100 a page. Each has its national ID, applicant names, reason, and documents stored out of attached.
+- **Held**: a held submission comes with `comparison`, each match field (`match_fields`, default first name, last name, date of birth, sex) with its form label, the value in the MIS as the record is now, the value applied, and whether they differ (case and extra spaces ignored). It is the same comparison the import holds a submission on.
+- **Counts**: `summary` counts the submissions by outcome and their documents by status, over the search but not the outcome filter.
+
+#### Reacting to an imported application
+
+Other modules can act on each application without msr_etl depending on them: `msr_etl.signals.kobo_submission_applied` is sent once an application has created (`IMPORTED`) or updated (`UPDATED`) its Individual, after the transaction commits, with `submission`, `individual` and `status`. Held and refused applications don't send it. `msr_etl.signals.applicant_document_stored` is sent, with `document`, once an applicant's document has been downloaded and stored; documents are downloaded after their application is imported, so this is when a module reading a file can act on it. A receiver that raises is logged and doesn't interrupt the import or the download.
+
+```python
+from msr_etl.signals import kobo_submission_applied
+
+def on_applied(sender, submission, individual, status, **kwargs):
+    ...
+
+kobo_submission_applied.connect(on_applied)
+```
+
+#### Before switching Kobo off
+
+`manage.py kobo_reconcile [--source kobo] [--checksums] [--json report.json]` checks, after the final transfer, that the MIS holds everything Kobo has. It is read-only, and exits with an error while there are gaps, each listed with what fixes it:
+
+- **not in MIS**: submissions Kobo has and the MIS hasn't stored (run the import).
+- **unfinished**: stored but still `RECEIVED` (run the import again).
+- **unregistered**: an attachment of a stored submission with no `ApplicantDocument`.
+- **not stored**: documents pending or failed (wait for the download, or `kobo_documents_retry`).
+- **missing files**: stored documents whose file isn't in the file storage.
+- **wrong size**: a stored file that is empty or not the size downloaded (checked on every run).
+- **checksum mismatch** (with `--checksums`, which re-reads every file): a stored file that differs from what was downloaded.
+
+Kobo's submission list is paged until Kobo's own count is reached, and fewer rows than that is an error rather than a short list. The report says whether the form is still open in Kobo: close it before the final check, or more may arrive after it. Submissions the MIS keeps that Kobo no longer has (deleted there) are counted, not treated as gaps. `--json` writes the full report, with every item rather than the first 50 of each gap.
+
+#### The form in the MIS
+
+The Kobo form is kept as data, so the MIS can follow it without hand edits.
+
+- **Form versions**: `kobo_form.normalise_form()` reads a form, from Kobo's API or an exported XLSForm, into its steps (groups), questions and choice labels. Each version is kept in `KoboFormVersion`. Every Kobo run stores the deployed version if it is new, so each submission is shown with the form it was filled in on (its `__version__`). A submission whose version isn't stored (sent before the first sync) shows its raw answers instead, since another version's labels could be wrong for it.
+- **The individual schema comes from the form**: `python manage.py kobo_form --source <source_type> [--xlsform <file>] [--schema-out <file>] [--individual-config <file>]` stores the form (from Kobo, or from an exported XLSForm) and writes the schema: one property per answer, titled with its question and typed for the import (`integer`, `number`, else `string`), with `national_id` unique and the Kobo references added. `--individual-config` sets `individual_schema` in an individual module config file, e.g. in coremis-configs. Re-run it after a form change, since the import refuses answers the schema doesn't declare.
+- **An application as the form**: the `koboApplications(individualId)` query returns an Individual's applications, newest first, each with its status and reason, form version, and its answers laid out as the form's steps: question labels, choice labels for select answers, and MIS names for city, ward and neighbourhood answers. Questions an applicant didn't reach are left out. It needs the individual search right and follows the individual's location limits.
 
 ### Keeping sources apart
 

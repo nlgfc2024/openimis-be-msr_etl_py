@@ -5,6 +5,8 @@ from msr_etl.services.base import MsrETLService
 from msr_etl.sinks import DataSink, IndividualImportSink, LocationImportSink
 from msr_etl.source_registry import (
     DEFAULT_SOURCE_TYPE,
+    get_connector,
+    individual_sink_class,
     resolve_individual_source,
     resolve_location_source,
     location_sink_class,
@@ -49,8 +51,9 @@ class UBRIndividualService(MsrETLService):
                  source: DataSource = None,
                  adapter: DataAdapter = None,
                  sink: DataSink = None):
-        # Area pulls need a district (without one MSR is queried everywhere); file imports name households
-        if not district and not upload_id:
+        # Area pulls need a district (without one MSR is queried everywhere); file imports name households,
+        # and a Kobo import takes whatever was submitted
+        if get_connector(source_type) != "kobo" and not district and not upload_id:
             raise ValueError("district is required for UBR household imports")
         if village and not gvh:
             raise ValueError("gvh is required when village is provided")
@@ -91,7 +94,7 @@ class UBRIndividualService(MsrETLService):
                 },
             ),
             adapter=adapter or adapter_cls(source_type=resolved_source_type),
-            sink=sink or IndividualImportSink(user, source_type=resolved_source_type)
+            sink=sink or individual_sink_class(resolved_source_type)(user, source_type=resolved_source_type)
         )
 
 
@@ -106,6 +109,7 @@ class UBRLocationService(MsrETLService):
                  village: str = None,
                  msr_district_id: int = None,
                  district_uuid: str = None,
+                 upload_id: str = None,
                  source: DataSource = None,
                  adapter: DataAdapter = None,
                  sink: DataSink = None):
@@ -129,8 +133,8 @@ class UBRLocationService(MsrETLService):
         super().__init__(
             source=source or _build_source(
                 source_cls, resolved_source_type,
-                filters={"district": district, "ta": ta, "gvh": gvh,
-                         "village": village, "msr_district_id": msr_district_id},
+                filters={"district": district, "ta": ta, "gvh": gvh, "village": village,
+                         "msr_district_id": msr_district_id, "upload_id": upload_id},
             ),
             adapter=adapter or adapter_cls(source_type=resolved_source_type),
             sink=sink or location_sink_class(resolved_source_type)(user, source_type=resolved_source_type)

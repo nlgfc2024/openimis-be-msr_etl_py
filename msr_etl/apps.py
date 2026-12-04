@@ -15,6 +15,23 @@ DEFAULT_CONFIG = {
     "sync_sweep_interval_minutes": 5,
     "sync_orphan_grace_minutes": 10,
     "job_stale_after_hours": 12,
+    # How often Kobo sources are checked for new submissions (a webhook can start a run sooner)
+    "kobo_import_interval_minutes": 15,
+    # A Kobo run not heard from for this long no longer blocks the next one (its worker died)
+    "kobo_run_stale_minutes": 30,
+    # Applicant documents copied from Kobo: where they go in the file storage, how often a failing one is retried,
+    # and the right to open them (national IDs and bank statements: give it to document reviewers only)
+    "kobo_documents_path": "kobo_documents",
+    "kobo_document_max_attempts": 5,
+    # A larger attachment is refused rather than stored
+    "kobo_document_max_bytes": 100 * 1024 * 1024,
+    # A spreadsheet shown in the page as a table: rows and columns per sheet, and the largest file read
+    "kobo_table_max_rows": 1000,
+    "kobo_table_max_columns": 50,
+    "kobo_table_max_bytes": 20 * 1024 * 1024,
+    "applicant_document_perms": ["953003"],
+    # Reviewing Kobo submissions (held ones, no national ID...): personal data, give it to reviewers only
+    "kobo_submission_perms": ["953004"],
     "sources": {
         "msr_geo_v3": {
             "enabled": False,
@@ -116,6 +133,16 @@ class MsrEtlConfig(AppConfig):
     sync_sweep_interval_minutes = None
     sync_orphan_grace_minutes = None
     job_stale_after_hours = None
+    kobo_import_interval_minutes = None
+    kobo_run_stale_minutes = None
+    kobo_documents_path = None
+    kobo_document_max_attempts = None
+    kobo_document_max_bytes = None
+    kobo_table_max_rows = None
+    kobo_table_max_columns = None
+    kobo_table_max_bytes = None
+    applicant_document_perms = None
+    kobo_submission_perms = None
 
     sources = None
     _legacy_ubr_config = {}
@@ -147,3 +174,20 @@ class MsrEtlConfig(AppConfig):
         self._load_config(cfg)
         from msr_etl.household_gps import connect_signals
         connect_signals()
+        self._share_location_code_history()
+
+    @staticmethod
+    def _share_location_code_history():
+        """Let enrolment's conditions on answered location codes also match codes replaced since (no-op without
+        enrolment, or with an enrolment that has no such hook)."""
+        from django.apps import apps
+
+        if not apps.is_installed("enrolment"):
+            return
+        try:
+            from enrolment.locations import register_location_code_history
+        except ImportError:
+            return
+        from msr_etl.location_file import former_location_codes
+
+        register_location_code_history(former_location_codes)

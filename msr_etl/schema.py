@@ -1,7 +1,13 @@
 import graphene
+from django.contrib.auth.models import AnonymousUser
+from django.db.models import Count, Q
 
 from msr_etl.apps import MsrEtlConfig
 from msr_etl.gql_queries import (
+    ApplicantDocumentGQLType,
+    KoboApplicationGQLType,
+    KoboSubmissionGQLType,
+    KoboSubmissionsGQLType,
     MsrEtlServiceGQLType,
     MsrEtlServicesListGQLType,
     MsrEtlSourceTypeGQLType,
@@ -11,7 +17,9 @@ from msr_etl.gql_queries import (
     MsrUbrLocationBatchGQLType,
     MsrUbrLocationsGQLType,
 )
-from msr_etl.models import MsrEtlSyncUnit
+from msr_etl.kobo_documents import TABLE_MIMETYPES
+from msr_etl.kobo_form import application_sections, form_fields, form_for_submission, raw_answers
+from msr_etl.models import ApplicantDocument, KoboSubmission, MsrEtlSyncUnit
 from msr_etl.gql_mutations import (
     MsrEtlServiceMutation,
     SaveMsrUbrIndividualsMutation,
@@ -19,7 +27,9 @@ from msr_etl.gql_mutations import (
     ScheduleMsrUbrIndividualsImportMutation,
     ScheduleMsrUbrLocationsImportMutation,
 )
-from msr_etl.source_registry import list_individual_source_types, list_location_source_types, get_connector
+from msr_etl.source_registry import (
+    DEFAULT_SOURCE_TYPE, list_individual_source_types, list_location_source_types, source_enabled, get_connector,
+)
 from msr_etl.sources import UBRIndividualSource, UBRLocationSource
 from msr_etl.utils import (
     get_class_by_name,
@@ -78,6 +88,25 @@ class Query(graphene.ObjectType):
 
     msr_etl_source_types = graphene.Field(MsrEtlSourceTypesGQLType)
 
+    kobo_applications = graphene.List(
+        KoboApplicationGQLType,
+        individual_id=graphene.Argument(graphene.UUID, required=True),
+    )
+
+    kobo_submissions = graphene.Field(
+        KoboSubmissionsGQLType,
+        source_type=graphene.String(),
+        status=graphene.String(),
+        search=graphene.String(),
+        first=graphene.Int(default_value=20),
+        offset=graphene.Int(default_value=0),
+    )
+
+    applicant_documents = graphene.List(
+        ApplicantDocumentGQLType,
+        individual_id=graphene.Argument(graphene.UUID, required=True),
+    )
+
     msr_etl_sync_units = graphene.Field(
         MsrEtlSyncUnitsGQLType,
         job_uuid=graphene.Argument(graphene.String, required=True),
@@ -119,6 +148,8 @@ class Query(graphene.ObjectType):
     def resolve_msr_ubr_individuals(parent, info, **kwargs):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
             raise PermissionError("Unauthorized")
+        if not source_enabled():
+            raise ValueError(f"The '{DEFAULT_SOURCE_TYPE}' source is turned off on this instance")
 
         lower_percentile_category = kwargs.get("lower_percentile_category")
         upper_percentile_category = kwargs.get("upper_percentile_category")
@@ -167,6 +198,8 @@ class Query(graphene.ObjectType):
     def resolve_msr_ubr_locations(parent, info, **kwargs):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
             raise PermissionError("Unauthorized")
+        if not source_enabled():
+            raise ValueError(f"The '{DEFAULT_SOURCE_TYPE}' source is turned off on this instance")
 
         source = UBRLocationSource()
         raw_batches = source.fetch(
@@ -187,6 +220,95 @@ class Query(graphene.ObjectType):
             batches=batches,
             count=sum(batch.count for batch in batches),
         )
+
+    @staticmethod
+    def _visible_individual(info, individual_id):
+        # The same right and location limits as reading the individual itself
+        from individual.apps import IndividualConfig
+        from individual.gql_queries import IndividualGQLType
+
+        user = info.context.user
+        if type(user) is AnonymousUser or not user.has_perms(IndividualConfig.gql_individual_search_perms):
+            raise PermissionError("Unauthorized")
+        return IndividualGQLType.get_queryset(None, info).filter(id=individual_id).exists()
+
+    def resolve_applicant_documents(parent, info, individual_id, **kwargs):
+        if not Query._visible_individual(info, individual_id):
+            return []
+        rights = MsrEtlConfig.applicant_document_perms or []
+        can_open = bool(rights) and info.context.user.has_perms(rights)
+        documents, labels = [], {}
+        for document in ApplicantDocument.objects.filter(individual_id=individual_id) \
+                .select_related("submission").order_by("-submission__kobo_id", "question"):
+            submission = document.submission
+            if submission.id not in labels:
+                form = form_for_submission(submission)
+                labels[submission.id] = {f["name"]: f["label"] for f in form_fields(form)} if form else {}
+            stored = document.status == ApplicantDocument.Status.STORED
+            url = f"msr_etl/individuals/{individual_id}/documents/{document.id}/" if can_open and stored else None
+            documents.append(ApplicantDocumentGQLType(
+                id=str(document.id), kobo_id=submission.kobo_id, document_type=document.document_type,
+                label=labels[submission.id].get(document.document_type) or document.document_type,
+                filename=document.filename, mimetype=document.mimetype, size=document.size, status=document.status,
+                stored_at=document.stored_at, can_open=can_open and stored,
+                url=url, table_url=f"{url}table/" if url and document.mimetype in TABLE_MIMETYPES else None,
+            ))
+        return documents
+
+    def resolve_kobo_submissions(parent, info, source_type=None, status=None, search=None, first=20, offset=0,
+                                 **kwargs):
+        from msr_etl import kobo_review
+        from msr_etl.kobo_runs import kobo_source_types
+
+        user = info.context.user
+        rights = MsrEtlConfig.kobo_submission_perms or []
+        if type(user) is AnonymousUser or not rights or not user.has_perms(rights):
+            raise PermissionError("Unauthorized")
+        sources = kobo_source_types()
+        if source_type:
+            sources = [source for source in sources if source == source_type]
+        submissions = kobo_review.search(kobo_review.visible_submissions(user, sources), search)
+        filtered = submissions.filter(status=status) if status else submissions
+        first, offset = min(max(int(first or 20), 1), 100), max(int(offset or 0), 0)
+        # id breaks ties between sources sharing Kobo ids, so pages don't skip or repeat rows
+        page = filtered.select_related("individual").annotate(
+            document_count=Count("documents"),
+            stored_count=Count("documents", filter=Q(documents__status=ApplicantDocument.Status.STORED)),
+        ).order_by("-kobo_id", "id")[offset:offset + first]
+        items, labels = [], {}
+        for submission in page:
+            answers = kobo_review.answers(submission)
+            rows = kobo_review.comparison(submission)
+            if rows:
+                key = (submission.source_type, submission.asset_uid, (submission.data or {}).get("__version__"))
+                if key not in labels:
+                    form = form_for_submission(submission)
+                    labels[key] = {f["name"]: f["label"] for f in form_fields(form)} if form else {}
+                rows = [{**row, "label": labels[key].get(row["field"]) or row["field"]} for row in rows]
+            items.append(KoboSubmissionGQLType(
+                id=str(submission.id), source_type=submission.source_type, kobo_id=submission.kobo_id,
+                submitted_at=submission.submitted_at, status=submission.status, reason=submission.reason,
+                national_id=submission.national_id, first_name=str(answers.get("first_name") or ""),
+                last_name=str(answers.get("last_name") or ""),
+                individual_id=str(submission.individual_id) if submission.individual_id else None,
+                comparison=rows, documents=submission.document_count, documents_stored=submission.stored_count,
+            ))
+        return KoboSubmissionsGQLType(items=items, total_count=filtered.count(),
+                                      summary=kobo_review.summary(submissions))
+
+    def resolve_kobo_applications(parent, info, individual_id, **kwargs):
+        if not Query._visible_individual(info, individual_id):
+            return []
+        applications = []
+        for submission in KoboSubmission.objects.filter(individual_id=individual_id).order_by("-kobo_id"):
+            form = form_for_submission(submission)
+            applications.append(KoboApplicationGQLType(
+                id=str(submission.id), kobo_id=submission.kobo_id, status=submission.status,
+                reason=submission.reason, submitted_at=submission.submitted_at,
+                form_version=(form or {}).get("version") or "",
+                sections=application_sections(submission, form) if form else raw_answers(submission),
+            ))
+        return applications
 
     def resolve_msr_etl_source_types(parent, info, **kwargs):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):

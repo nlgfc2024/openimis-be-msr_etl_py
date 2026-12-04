@@ -1,9 +1,12 @@
 from typing import Dict, Final, Tuple, Type
 
-from msr_etl.adapters import DataAdapter, OpenimisHouseholdAdapter, UBRIndividualAdapter, UBRLocationAdapter
+from msr_etl.adapters import (
+    DataAdapter, ExcelLocationAdapter, KoboIndividualAdapter, OpenimisHouseholdAdapter, UBRIndividualAdapter,
+    UBRLocationAdapter,
+)
 from msr_etl.apps import MsrEtlConfig
 from msr_etl.sources import (
-    DataSource, MsrFormNumberSource, OpenimisHouseholdSource, UBRIndividualSource, UBRLocationSource,
+    DataSource, ExcelLocationSource, KoboSubmissionSource, MsrFormNumberSource, OpenimisHouseholdSource, UBRIndividualSource, UBRLocationSource,
 )
 
 from msr_etl.adapters.msr_geo_adapter import MsrGeoAdapter
@@ -18,11 +21,20 @@ INDIVIDUAL_CONNECTOR_REGISTRY: ConnectorRegistry = {
     "openimis_gql": (OpenimisHouseholdSource, OpenimisHouseholdAdapter),
     # Households listed by form number in an uploaded file (e.g. UPG's SCTP export), fetched from MSR
     "msr_form_numbers": (MsrFormNumberSource, UBRIndividualAdapter),
+    # Applications submitted through a Kobo form (e.g. Urban MEP)
+    "kobo": (KoboSubmissionSource, KoboIndividualAdapter),
+}
+
+# Connectors whose records need their own sink; the others use the kind's default
+_INDIVIDUAL_SINKS = {
+    "kobo": "msr_etl.sinks.kobo_individual_import_sink.KoboIndividualImportSink",
 }
 
 LOCATION_CONNECTOR_REGISTRY: ConnectorRegistry = {
     "msr_api": (UBRLocationSource, UBRLocationAdapter),
     "msr_geo_v3": (MsrGeoSource, MsrGeoAdapter),
+    # A location list uploaded as a file (e.g. the city councils' wards and neighbourhoods)
+    "excel_locations": (ExcelLocationSource, ExcelLocationAdapter),
 }
 
 
@@ -81,6 +93,20 @@ def _list_for_kind(registry, kind):
     )
 
 
+def source_enabled(source_type=None):
+    # "enabled": false turns a source off, e.g. the default ubr source on an instance without MSR
+    return MsrEtlConfig.get_source_config(source_type or DEFAULT_SOURCE_TYPE).get("enabled", True) is not False
+
+
 def _supports_kind(source_type, kind):
     config = MsrEtlConfig.get_source_config(source_type)
-    return config.get("enabled", True) and config.get("kind", "both") in (kind, "both")
+    return source_enabled(source_type) and config.get("kind", "both") in (kind, "both")
+
+
+def individual_sink_class(source_type=None):
+    """The sink a source's individual records go to: its connector's own, else IndividualImportSink."""
+    from django.utils.module_loading import import_string
+    from msr_etl.sinks import IndividualImportSink
+
+    path = _INDIVIDUAL_SINKS.get(get_connector(source_type))
+    return import_string(path) if path else IndividualImportSink
