@@ -20,6 +20,7 @@ from msr_etl.sinks import IndividualImportSink, LocationImportSink
 from msr_etl.services import UBRIndividualService, UBRLocationService
 from msr_etl import kobo_runs
 from msr_etl.source_registry import DEFAULT_SOURCE_TYPE, get_connector
+from msr_etl.source_access import require_individual_source_access
 from core.services import run_as_scheduled_job
 
 
@@ -99,6 +100,14 @@ class MsrEtlServiceMutation(BaseMutation):
                 }]
 
             etl_service_class = get_class_by_name(MSR_ETL_CLASS, name_of_service)
+            if etl_service_class and issubclass(
+                etl_service_class,
+                UBRIndividualService,
+            ):
+                require_individual_source_access(
+                    user,
+                    data.get("source_type"),
+                )
             service_kwargs = cls._get_supported_service_kwargs(etl_service_class, data)
 
             # Instantiate and execute the ETL service
@@ -147,6 +156,7 @@ class ScheduleMsrUbrIndividualsImportMutation(BaseMutation):
         if type(user) is AnonymousUser or not user.id or not user.has_perms(
                 MsrEtlConfig.gql_mutation_execute_msr_etl_rule_perms):
             raise ValidationError("mutation.authentication_required")
+        require_individual_source_access(user, data.get("source_type"))
 
     @classmethod
     def _mutate(cls, user, **data):
@@ -154,6 +164,11 @@ class ScheduleMsrUbrIndividualsImportMutation(BaseMutation):
             client_mutation_id = data.pop('client_mutation_id', None)
             data.pop('client_mutation_label', None)
             service_kwargs = build_schedule_service_kwargs(UBRIndividualService, "individual", data)
+            # Job history authorization must not infer the configured default.
+            # Persist the resolved source identity for every new individual job.
+            service_kwargs["source_type"] = (
+                service_kwargs.get("source_type") or DEFAULT_SOURCE_TYPE
+            )
             # constructed only to validate inputs (district/ta/gvh) - no UBR call yet
             UBRIndividualService(user, **service_kwargs)
 
@@ -194,6 +209,7 @@ class SaveMsrUbrIndividualsMutation(BaseMutation):
         cls._validate_user(user)
         if not data.get("individuals"):
             raise ValidationError("msr_etl.mutation.individuals_required")
+        require_individual_source_access(user, DEFAULT_SOURCE_TYPE)
 
     @classmethod
     def _mutate(cls, user, **data):

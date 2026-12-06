@@ -21,6 +21,11 @@ class FilterSchemaTestMixin:
 
     def setUp(self):
         super().setUp()
+        access = patch(
+            "msr_etl.gql_mutations.require_individual_source_access",
+        )
+        access.start()
+        self.addCleanup(access.stop)
         self._original_sources = MsrEtlConfig.sources
         MsrEtlConfig.sources = {
             "ubr": {

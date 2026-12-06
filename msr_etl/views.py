@@ -13,6 +13,7 @@ from msr_etl.form_numbers import DEFAULT_FORM_NUMBER_COLUMN, FormNumberFileError
 from msr_etl.kobo_documents import INLINE_MIMETYPES, TableError, read_table
 from msr_etl.location_file import LocationFileError, read_location_file, resolve_location_codes
 from msr_etl.models import ApplicantDocument, ApplicantDocumentAccess, MsrEtlUpload
+from msr_etl.source_access import require_individual_source_access
 from msr_etl.source_registry import source_enabled
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ def upload_import_file(request):
     if not handler:
         return Response({"success": False, "error": f"Source '{source_type}' does not import from a file"},
                         status=status.HTTP_400_BAD_REQUEST)
+    if config.get("connector") == FORM_NUMBER_CONNECTOR:
+        require_individual_source_access(request.user, source_type)
     if not upload_file:
         return Response({"success": False, "error": "No file uploaded"}, status=status.HTTP_400_BAD_REQUEST)
     return handler(request, source_type, upload_file, config)
