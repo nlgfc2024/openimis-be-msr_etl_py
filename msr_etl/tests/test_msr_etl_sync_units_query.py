@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
 
@@ -9,6 +9,11 @@ from msr_etl.schema import Query
 class ResolveMsrEtlSyncUnitsTestCase(TestCase):
 
     def setUp(self):
+        visible_job_patcher = patch(
+            "msr_etl.schema.require_visible_job",
+        )
+        self.visible_job = visible_job_patcher.start()
+        self.addCleanup(visible_job_patcher.stop)
         self.job_uuid = "88888888-8888-8888-8888-888888888888"
         self.info = MagicMock()
         self.info.context.user.has_perms.return_value = True

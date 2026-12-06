@@ -40,6 +40,13 @@ from msr_etl.utils import (
     get_classes_in_module,
     MSR_ETL_CLASS
 )
+from msr_etl.job_access import (
+    install_async_job_visibility_filter,
+    require_visible_job,
+)
+
+
+install_async_job_visibility_filter()
 
 
 def _source_type_options(source_types, kind):
@@ -337,7 +344,9 @@ class Query(graphene.ObjectType):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
             raise PermissionError("Unauthorized")
 
-        qs = MsrEtlSyncUnit.objects.filter(job_uuid=kwargs.get("job_uuid"))
+        job_uuid = kwargs.get("job_uuid")
+        require_visible_job(info, job_uuid)
+        qs = MsrEtlSyncUnit.objects.filter(job_uuid=job_uuid)
         if kwargs.get("unit_type"):
             qs = qs.filter(unit_type=kwargs["unit_type"])
         if kwargs.get("sync_status"):
