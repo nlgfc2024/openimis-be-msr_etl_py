@@ -31,6 +31,7 @@ from msr_etl.source_registry import (
     DEFAULT_SOURCE_TYPE, list_individual_source_types, list_location_source_types, source_enabled,
 )
 from msr_etl.source_access import (
+    benefit_plan_access_control_enabled,
     filter_accessible_individual_source_types,
     require_individual_source_access,
 )
@@ -345,7 +346,8 @@ class Query(graphene.ObjectType):
             raise PermissionError("Unauthorized")
 
         job_uuid = kwargs.get("job_uuid")
-        require_visible_job(info, job_uuid)
+        if benefit_plan_access_control_enabled():
+            require_visible_job(info, job_uuid)
         qs = MsrEtlSyncUnit.objects.filter(job_uuid=job_uuid)
         if kwargs.get("unit_type"):
             qs = qs.filter(unit_type=kwargs["unit_type"])

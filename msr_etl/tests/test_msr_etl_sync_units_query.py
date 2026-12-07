@@ -9,6 +9,12 @@ from msr_etl.schema import Query
 class ResolveMsrEtlSyncUnitsTestCase(TestCase):
 
     def setUp(self):
+        enabled_patcher = patch(
+            "msr_etl.schema.benefit_plan_access_control_enabled",
+            return_value=True,
+        )
+        self.enabled = enabled_patcher.start()
+        self.addCleanup(enabled_patcher.stop)
         visible_job_patcher = patch(
             "msr_etl.schema.require_visible_job",
         )
@@ -39,6 +45,19 @@ class ResolveMsrEtlSyncUnitsTestCase(TestCase):
         result = Query.resolve_msr_etl_sync_units(None, self.info, job_uuid=self.job_uuid)
         self.assertEqual(result.total_count, 2)
         self.assertEqual(result.count, 2)
+        self.visible_job.assert_called_once_with(self.info, self.job_uuid)
+
+    def test_feature_disabled_preserves_legacy_sync_log_visibility(self):
+        self.enabled.return_value = False
+
+        result = Query.resolve_msr_etl_sync_units(
+            None,
+            self.info,
+            job_uuid=self.job_uuid,
+        )
+
+        self.assertEqual(result.total_count, 2)
+        self.visible_job.assert_not_called()
 
     def test_filters_by_sync_status(self):
         result = Query.resolve_msr_etl_sync_units(

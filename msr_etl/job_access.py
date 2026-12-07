@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from django.apps import apps
 from django.core.exceptions import PermissionDenied
 from django.db.models import Q
 
@@ -9,9 +10,6 @@ from msr_etl.models import MsrEtlSyncUnit
 from msr_etl.source_access import (
     benefit_plan_access_control_enabled,
     can_access_individual_source,
-)
-from social_protection.benefit_plan_access import (
-    has_all_benefit_plans_access,
 )
 
 
@@ -27,6 +25,16 @@ def _metadata_source(params):
     if not isinstance(source_type, str) or not source_type.strip():
         return None
     return source_type.strip()
+
+
+def has_all_benefit_plans_access(user):
+    """Use the shared bypass helper without requiring Social Protection."""
+    if not apps.is_installed("social_protection"):
+        return False
+    from social_protection.benefit_plan_access import (
+        has_all_benefit_plans_access as shared_has_all_access,
+    )
+    return shared_has_all_access(user)
 
 
 def _historical_unit_sources(job_ids):
@@ -46,27 +54,21 @@ def _historical_unit_sources(job_ids):
     }
 
 
-def _authorized_individual_job_ids(queryset, user):
-    jobs = list(
-        queryset.filter(
-            module=MODULE,
-            job_type=INDIVIDUAL_IMPORT_JOB_TYPE,
-        ).values_list("id", "params")
-    )
-    missing_ids = [
-        job_id for job_id, params in jobs if not _metadata_source(params)
-    ]
-    historical_sources = (
-        _historical_unit_sources(missing_ids) if missing_ids else {}
-    )
-    access_by_source = {}
+def _persisted_source_values(queryset):
+    """Map raw JSON values to normalized reliable source identities."""
+    values = queryset.values_list("params__source_type", flat=True).distinct()
+    persisted = {}
+    for value in values:
+        source_type = _metadata_source({"source_type": value})
+        if source_type is not None:
+            persisted[value] = source_type
+    return persisted
+
+
+def _authorized_historical_job_ids(job_ids, user, access_by_source):
+    historical_sources = _historical_unit_sources(job_ids)
     authorized = []
-    for job_id, params in jobs:
-        source_type = (
-            _metadata_source(params) or historical_sources.get(job_id)
-        )
-        if source_type is None:
-            continue
+    for job_id, source_type in historical_sources.items():
         if source_type not in access_by_source:
             access_by_source[source_type] = can_access_individual_source(
                 user,
@@ -84,10 +86,52 @@ def filter_visible_async_jobs(queryset, user):
         or has_all_benefit_plans_access(user)
     ):
         return queryset
-    authorized_ids = _authorized_individual_job_ids(queryset, user)
+
+    individual_jobs = queryset.filter(
+        module=MODULE,
+        job_type=INDIVIDUAL_IMPORT_JOB_TYPE,
+    )
+    persisted_sources = _persisted_source_values(individual_jobs)
+    access_by_source = {}
+    authorized_values = []
+    for raw_value, source_type in persisted_sources.items():
+        if source_type not in access_by_source:
+            access_by_source[source_type] = can_access_individual_source(
+                user,
+                source_type,
+            )
+        if access_by_source[source_type]:
+            authorized_values.append(raw_value)
+
+    # Only jobs outside the reliable persisted-metadata set are historical.
+    # A valid unauthorized source can therefore never enter the fallback.
+    persisted_job_ids = individual_jobs.filter(
+        params__source_type__in=list(persisted_sources),
+    ).values("id")
+    historical_ids = list(
+        individual_jobs.exclude(id__in=persisted_job_ids).values_list(
+            "id",
+            flat=True,
+        )
+    )
+    authorized_historical_ids = (
+        _authorized_historical_job_ids(
+            historical_ids,
+            user,
+            access_by_source,
+        )
+        if historical_ids
+        else []
+    )
+
+    individual_job = Q(
+        module=MODULE,
+        job_type=INDIVIDUAL_IMPORT_JOB_TYPE,
+    )
     return queryset.filter(
-        ~Q(module=MODULE, job_type=INDIVIDUAL_IMPORT_JOB_TYPE)
-        | Q(id__in=authorized_ids)
+        ~individual_job
+        | Q(params__source_type__in=authorized_values)
+        | Q(id__in=authorized_historical_ids)
     )
 
 
