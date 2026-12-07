@@ -87,6 +87,7 @@ class SourceAccessPolicyTest(SimpleTestCase):
 
     def test_unmapped_source_is_rejected_before_assignment_bypasses(self):
         require_plan = Mock()
+        source_type = "source-without-plan"
         with patch(
             "msr_etl.source_access._shared_access_helpers",
             return_value=(lambda: True, require_plan),
@@ -94,8 +95,8 @@ class SourceAccessPolicyTest(SimpleTestCase):
             "msr_etl.source_access.get_source_benefit_plan_ids",
             return_value=[],
         ):
-            with self.assertRaisesMessage(PermissionDenied, "not mapped"):
-                require_individual_source_access(Mock(), "unmapped")
+            with self.assertRaisesMessage(PermissionDenied, source_type):
+                require_individual_source_access(Mock(), source_type)
 
         require_plan.assert_not_called()
 
@@ -208,9 +209,9 @@ class BenefitPlanSourceAccessTest(TestCase):
         self.assertTrue(can_access_individual_source(self.both_user, "shared"))
 
     def test_unmapped_and_deleted_only_sources_are_rejected(self):
-        with self.assertRaisesMessage(PermissionDenied, "not mapped"):
+        with self.assertRaisesMessage(PermissionDenied, "unmapped"):
             require_individual_source_access(self.superuser, "unmapped")
-        with self.assertRaisesMessage(PermissionDenied, "not mapped"):
+        with self.assertRaisesMessage(PermissionDenied, "deleted-only"):
             require_individual_source_access(self.superuser, "deleted-only")
 
     def test_mapping_resolves_active_plans_from_json_ext(self):

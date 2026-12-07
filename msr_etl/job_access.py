@@ -10,6 +10,9 @@ from msr_etl.source_access import (
     benefit_plan_access_control_enabled,
     can_access_individual_source,
 )
+from social_protection.benefit_plan_access import (
+    has_all_benefit_plans_access,
+)
 
 
 MODULE = "msr_etl"
@@ -76,7 +79,10 @@ def _authorized_individual_job_ids(queryset, user):
 
 def filter_visible_async_jobs(queryset, user):
     """Apply source authorization after core's ordinary job visibility."""
-    if not benefit_plan_access_control_enabled():
+    if (
+        not benefit_plan_access_control_enabled()
+        or has_all_benefit_plans_access(user)
+    ):
         return queryset
     authorized_ids = _authorized_individual_job_ids(queryset, user)
     return queryset.filter(

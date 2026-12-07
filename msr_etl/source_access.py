@@ -78,7 +78,8 @@ def require_individual_source_access(user, source_type):
     plan_ids = get_source_benefit_plan_ids(source_type)
     if not plan_ids:
         raise PermissionDenied(
-            "Individual data source is not mapped to an active Benefit Plan."
+            f"Individual data source '{source_type}' is not mapped to an "
+            "active Benefit Plan."
         )
 
     require_benefit_plan_access = helpers[1]

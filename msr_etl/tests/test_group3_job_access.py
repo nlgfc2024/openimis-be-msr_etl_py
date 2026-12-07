@@ -27,10 +27,16 @@ class Group3JobAccessTest(TestCase):
             "msr_etl.job_access.can_access_individual_source",
             side_effect=lambda user, source: source == "sctp",
         )
+        all_plan_patcher = patch(
+            "msr_etl.job_access.has_all_benefit_plans_access",
+            return_value=False,
+        )
         self.enabled = enabled_patcher.start()
         self.source_access = source_access_patcher.start()
+        self.all_plan_access = all_plan_patcher.start()
         self.addCleanup(enabled_patcher.stop)
         self.addCleanup(source_access_patcher.stop)
+        self.addCleanup(all_plan_patcher.stop)
 
     def _job(
         self,
@@ -165,6 +171,22 @@ class Group3JobAccessTest(TestCase):
 
         self.assertIn(unresolved, self._filtered())
         self.source_access.assert_not_called()
+
+    @patch("msr_etl.job_access._historical_unit_sources")
+    def test_all_plan_access_returns_core_queryset_without_source_scan(
+        self,
+        historical_sources,
+    ):
+        unresolved = self._job(params={})
+        other_job = self._job(params={}, user=self.other)
+        self.all_plan_access.return_value = True
+
+        visible = self._filtered()
+
+        self.assertIn(unresolved, visible)
+        self.assertNotIn(other_job, visible)
+        self.source_access.assert_not_called()
+        historical_sources.assert_not_called()
 
     def test_core_job_ownership_still_applies_to_direct_lookup(self):
         job = self._job(params={"source_type": "sctp"}, user=self.other)
