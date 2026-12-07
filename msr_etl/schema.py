@@ -30,12 +30,24 @@ from msr_etl.gql_mutations import (
 from msr_etl.source_registry import (
     DEFAULT_SOURCE_TYPE, list_individual_source_types, list_location_source_types, source_enabled,
 )
+from msr_etl.source_access import (
+    benefit_plan_access_control_enabled,
+    filter_accessible_individual_source_types,
+    require_individual_source_access,
+)
 from msr_etl.sources import UBRIndividualSource, UBRLocationSource
 from msr_etl.utils import (
     get_class_by_name,
     get_classes_in_module,
     MSR_ETL_CLASS
 )
+from msr_etl.job_access import (
+    install_async_job_visibility_filter,
+    require_visible_job,
+)
+
+
+install_async_job_visibility_filter()
 
 
 def _source_type_options(source_types, kind):
@@ -147,6 +159,10 @@ class Query(graphene.ObjectType):
     def resolve_msr_ubr_individuals(parent, info, **kwargs):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
             raise PermissionError("Unauthorized")
+        require_individual_source_access(
+            info.context.user,
+            DEFAULT_SOURCE_TYPE,
+        )
         if not source_enabled():
             raise ValueError(f"The '{DEFAULT_SOURCE_TYPE}' source is turned off on this instance")
 
@@ -313,8 +329,15 @@ class Query(graphene.ObjectType):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
             raise PermissionError("Unauthorized")
 
+        individual_source_types = filter_accessible_individual_source_types(
+            info.context.user,
+            list_individual_source_types(),
+        )
         return MsrEtlSourceTypesGQLType(
-            individual_source_types=_source_type_options(list_individual_source_types(), "individual"),
+            individual_source_types=_source_type_options(
+                individual_source_types,
+                "individual",
+            ),
             location_source_types=_source_type_options(list_location_source_types(), "location"),
         )
 
@@ -322,7 +345,10 @@ class Query(graphene.ObjectType):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
             raise PermissionError("Unauthorized")
 
-        qs = MsrEtlSyncUnit.objects.filter(job_uuid=kwargs.get("job_uuid"))
+        job_uuid = kwargs.get("job_uuid")
+        if benefit_plan_access_control_enabled():
+            require_visible_job(info, job_uuid)
+        qs = MsrEtlSyncUnit.objects.filter(job_uuid=job_uuid)
         if kwargs.get("unit_type"):
             qs = qs.filter(unit_type=kwargs["unit_type"])
         if kwargs.get("sync_status"):

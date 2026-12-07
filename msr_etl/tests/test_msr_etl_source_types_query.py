@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from django.test import SimpleTestCase
 
@@ -11,6 +11,12 @@ class ResolveMsrEtlSourceTypesTestCase(SimpleTestCase):
     def setUp(self):
         self.info = MagicMock()
         self.info.context.user.has_perms.return_value = True
+        source_access = patch(
+            "msr_etl.schema.filter_accessible_individual_source_types",
+            side_effect=lambda _user, source_types: list(source_types),
+        )
+        source_access.start()
+        self.addCleanup(source_access.stop)
         self._original_sources = MsrEtlConfig.sources
         MsrEtlConfig.sources = {"acme": {"connector": "msr_api", "base_url": "https://example.org"}}
 
