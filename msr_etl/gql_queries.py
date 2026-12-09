@@ -18,6 +18,11 @@ class MsrEtlSourceTypeGQLType(graphene.ObjectType):
     filter_schema = GenericScalar()
 
 
+class MsrEtlFilterOptionGQLType(graphene.ObjectType):
+    value = graphene.String()
+    label = graphene.String()
+
+
 class MsrEtlSourceTypesGQLType(graphene.ObjectType):
     individual_source_types = graphene.List(MsrEtlSourceTypeGQLType)
     location_source_types = graphene.List(MsrEtlSourceTypeGQLType)

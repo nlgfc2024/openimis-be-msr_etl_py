@@ -8,6 +8,7 @@ from msr_etl.gql_queries import (
     KoboApplicationGQLType,
     KoboSubmissionGQLType,
     KoboSubmissionsGQLType,
+    MsrEtlFilterOptionGQLType,
     MsrEtlServiceGQLType,
     MsrEtlServicesListGQLType,
     MsrEtlSourceTypeGQLType,
@@ -28,7 +29,8 @@ from msr_etl.gql_mutations import (
     ScheduleMsrUbrLocationsImportMutation,
 )
 from msr_etl.source_registry import (
-    DEFAULT_SOURCE_TYPE, list_individual_source_types, list_location_source_types, source_enabled,
+    DEFAULT_SOURCE_TYPE, list_individual_source_types, list_location_source_types, resolve_individual_source,
+    source_enabled,
 )
 from msr_etl.source_access import (
     benefit_plan_access_control_enabled,
@@ -98,6 +100,12 @@ class Query(graphene.ObjectType):
     )
 
     msr_etl_source_types = graphene.Field(MsrEtlSourceTypesGQLType)
+
+    msr_etl_filter_options = graphene.List(
+        MsrEtlFilterOptionGQLType,
+        source_type=graphene.Argument(graphene.String, required=True),
+        field=graphene.Argument(graphene.String, required=True),
+    )
 
     kobo_applications = graphene.List(
         KoboApplicationGQLType,
@@ -324,6 +332,20 @@ class Query(graphene.ObjectType):
                 sections=application_sections(submission, form) if form else raw_answers(submission),
             ))
         return applications
+
+    def resolve_msr_etl_filter_options(parent, info, source_type, field, **kwargs):
+        """Options of an individual source's source_select filter field, listed by its connector."""
+        if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):
+            raise PermissionError("Unauthorized")
+        require_individual_source_access(info.context.user, source_type)
+        schema = (MsrEtlConfig.get_source_config(source_type).get("filter_schema") or {}).get("individual") or []
+        definition = next((f for f in schema if f.get("name") == field and f.get("type") == "source_select"), None)
+        if definition is None:
+            raise ValueError(f"Source '{source_type}' has no source_select filter '{field}'")
+        source_cls, _ = resolve_individual_source(source_type)
+        if not hasattr(source_cls, "filter_options"):
+            raise ValueError(f"Source '{source_type}' cannot list filter options")
+        return [MsrEtlFilterOptionGQLType(**option) for option in source_cls.filter_options(source_type, definition)]
 
     def resolve_msr_etl_source_types(parent, info, **kwargs):
         if not info.context.user.has_perms(MsrEtlConfig.gql_query_msr_etl_rule_perms):

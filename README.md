@@ -114,7 +114,9 @@ Each entry under `sources` is one `source_type`. Its `connector` picks the code 
 
 #### `filter_schema` fields
 
-Each field is `{name, label, type, required?, options?, min?, max?, maxLevel?, cols?}`, with `type` one of `location`, `select`, `multiselect`, `number`, `boolean` or `text`. A `location` field is sent as `district`/`ta`/`gvh`/`village`. The schedule mutations reject any `filters` key that is not in the source's schema for that import.
+Each field is `{name, label, type, required?, options?, options_from?, min?, max?, maxLevel?, cols?}`, with `type` one of `location`, `select`, `multiselect`, `source_select`, `number`, `boolean` or `text`. A `location` field is sent as `district`/`ta`/`gvh`/`village`. The schedule mutations reject any `filters` key that is not in the source's schema for that import.
+
+A `source_select` field is a dropdown whose options the source's connector lists live (query `msrEtlFilterOptions(sourceType, field)`), from the remote list named by `options_from`. Only `openimis_gql` supports it, with `options_from: "benefit_plans"` (see below).
 
 A `location` field renders one drill-down picker per level (District → TA → GVH → Village); each lists only the children of the level above, and only District is required. `maxLevel` sets how many levels are shown (default: the location module's `Location.MaxLevels`, 4).
 
@@ -157,11 +159,16 @@ Source config on the importing instance:
   "user_agent": "openimis-msr-etl-rmep",
   "household_filters": ["validation_status__exact__string=\"VERIFIED\""],
   "member_filters": {"validation_status": "VERIFIED"},
+  "membership_filters": {"primary_worker": true},
+  "primary_recipient_only": true,
   "page_size": 100,
   "timeout_seconds": 120,
   "retry_total": 3,
   "verify_ssl": true,
-  "filter_schema": {"individual": [{"name": "location", "label": "Location", "type": "location", "required": true}]}
+  "filter_schema": {"individual": [
+    {"name": "location", "label": "Location", "type": "location", "required": true},
+    {"name": "benefit_plan", "label": "Phase", "type": "source_select", "options_from": "benefit_plans", "required": true}
+  ]}
 }
 ```
 
@@ -169,15 +176,19 @@ Source config on the importing instance:
 |---|---|
 | `household_filters` | openIMIS `customFilters` on the household's `json_ext`, as `field__lookup__type=value` (strings quoted). The default selects households verified by household validation |
 | `member_filters` | Exact matches on each member's `json_ext`; `{}` keeps every member of a selected household |
+| `membership_filters` | Exact matches on each member's household membership `json_ext` (e.g. `{"primary_worker": true}` keeps only the primary worker); `{}` (default) keeps every member |
+| `primary_recipient_only` | Passed to the remote `group` query as `primaryRecipientOnly`. With a phase chosen, the remote returns only verified households that are ACTIVE beneficiaries of it. Default `false` |
 | `page_size` | Households per request, capped at 100 (openIMIS `RELAY_CONNECTION_MAX_LIMIT`) |
 
 Each member brings the fields above plus **any other field of the remote individual's `json_ext` that the local `individual_schema` declares**, so a new remote field (e.g. PWP's `business_type`) comes through once it is added to the importing instance's `individual_schema`, with no code change. Undeclared fields are skipped and logged, because the import rejects columns the schema doesn't declare. Household fields stay a fixed list: a household's `json_ext` is copied from its head.
+
+A `benefit_plan` filter field (`type: "source_select"`, `options_from: "benefit_plans"`) lets the user pick one of the remote's benefit plans (PWP phases, newest first) on each pull; the import then asks the remote only for that plan's households (`group(benefitPlanId: ...)`). Without the field, households are not scoped to a plan.
 
 Members without `ubr_id` are skipped. Primary recipients who aren't the household head have no role on the remote membership and are imported with an empty `individual_role`.
 
 #### Remote (PWP) setup
 
-1. **Service user**: a dedicated interactive user with a role holding only group search (`180001`), individual search (`159001`) and location query (`121901`). No mutation rights.
+1. **Service user**: a dedicated interactive user with a role holding only group search (`180001`), individual search (`159001`) and location query (`121901`), plus benefit plan search (`160001`) when a `benefit_plan` filter is configured. No mutation rights. With benefit plan access control on, assign it the plans it may read.
 2. **Location access**: with `ROW_SECURITY` on, the user only sees households in locations assigned to it, and openIMIS assignments (`UserDistrict`) count only locations of type `D`, which is the TA level in the MSR hierarchy. Assign every TA the importing instance may read; a TA left out is reported as "not found ... or not visible to its service user".
 3. **CSRF bypass**: outside dev mode, openIMIS list queries require a session CSRF token. Set `USER_AGENT_CSRF_BYPASS` on the remote to the source's `user_agent`. The value is matched as a substring, so keep it specific (`openimis-msr-etl-rmep`, not e.g. `python-requests`). Without it, requests fail with a `'csrftoken'` error.
 4. **Network/TLS**: the importing instance must reach `base_url`; keep `verify_ssl` true (or set `ca_bundle_path`).

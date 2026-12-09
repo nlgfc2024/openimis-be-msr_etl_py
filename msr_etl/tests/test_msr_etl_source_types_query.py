@@ -70,3 +70,45 @@ class ResolveMsrEtlSourceTypesTestCase(SimpleTestCase):
         result = Query.resolve_msr_etl_source_types(None, self.info)
         by_value = {option.value: option.filter_schema for option in result.individual_source_types}
         self.assertEqual(by_value["acme"], [])
+
+
+class ResolveMsrEtlFilterOptionsTestCase(SimpleTestCase):
+
+    def setUp(self):
+        self.info = MagicMock()
+        self.info.context.user.has_perms.return_value = True
+        access = patch("msr_etl.schema.require_individual_source_access")
+        self.access = access.start()
+        self.addCleanup(access.stop)
+        self._original_sources = MsrEtlConfig.sources
+        self.addCleanup(setattr, MsrEtlConfig, "sources", self._original_sources)
+        MsrEtlConfig.sources = {"pwp": {
+            "connector": "openimis_gql",
+            "kind": "individual",
+            "filter_schema": {"individual": [
+                {"name": "location", "type": "location"},
+                {"name": "benefit_plan", "type": "source_select", "options_from": "benefit_plans"},
+            ]},
+        }}
+
+    def _resolve(self, field="benefit_plan"):
+        return Query.resolve_msr_etl_filter_options(None, self.info, source_type="pwp", field=field)
+
+    @patch("msr_etl.sources.OpenimisHouseholdSource.filter_options", return_value=[{"value": "p1", "label": "PH1"}])
+    def test_lists_the_connector_options(self, filter_options):
+        result = self._resolve()
+
+        self.assertEqual([(o.value, o.label) for o in result], [("p1", "PH1")])
+        self.access.assert_called_once_with(self.info.context.user, "pwp")
+        filter_options.assert_called_once_with(
+            "pwp", {"name": "benefit_plan", "type": "source_select", "options_from": "benefit_plans"},
+        )
+
+    def test_denies_unauthorized_user(self):
+        self.info.context.user.has_perms.return_value = False
+        with self.assertRaises(PermissionError):
+            self._resolve()
+
+    def test_rejects_a_field_that_is_not_a_source_select(self):
+        with self.assertRaisesRegex(ValueError, "no source_select filter 'location'"):
+            self._resolve("location")
