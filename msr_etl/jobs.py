@@ -1,8 +1,9 @@
 import logging
 
+from msr_etl.job_access import require_job_owner_source_access
 from msr_etl.models import MsrEtlSyncUnit
 from msr_etl.services import UBRIndividualService, UBRLocationService
-from msr_etl.source_registry import get_connector
+from msr_etl.source_registry import DEFAULT_SOURCE_TYPE, get_connector
 from msr_etl.staging import (
     has_retryable_failed_units,
     job_has_failed_units,
@@ -18,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 def run_ubr_individuals_import(reporter, **params):
+    require_job_owner_source_access(
+        reporter.job,
+        params.get("source_type") or DEFAULT_SOURCE_TYPE,
+    )
     source = UBRIndividualService(reporter.job.user, **params).source
     _run_staged_import(reporter, source, MsrEtlSyncUnit.Kind.INDIVIDUAL)
     if get_connector(source.source_type) == KOBO_CONNECTOR:

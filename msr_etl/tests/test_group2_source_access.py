@@ -1,18 +1,27 @@
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from django.core.exceptions import PermissionDenied
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from core.models import AsyncJob
+from core.services import execute_async_job
+from core.test_helpers import create_test_technical_user
 from msr_etl.apps import MsrEtlConfig
 from msr_etl.gql_mutations import (
     MsrEtlServiceMutation,
     SaveMsrUbrIndividualsMutation,
     ScheduleMsrUbrIndividualsImportMutation,
 )
+from msr_etl.job_access import require_job_owner_source_access
+from msr_etl.jobs import run_ubr_individuals_import
+from msr_etl.models import MsrEtlSyncUnit
+from msr_etl.scheduled_tasks import sweep_sync_units
 from msr_etl.schema import Query
 from msr_etl.services import UBRIndividualService
 from msr_etl.views import (
@@ -310,3 +319,186 @@ class LegacyIndividualAccessTest(SimpleTestCase):
         self.assertEqual(len(result), 1)
         require_access.assert_called_once_with(self.user, "sctp")
         self.assertIn("Benefit Plan access", result[0]["detail"])
+
+
+class BackgroundJobOwnerAccessTest(SimpleTestCase):
+    def setUp(self):
+        self.user = MagicMock(username="programme-user")
+        self.job = SimpleNamespace(
+            id="11111111-1111-1111-1111-111111111111",
+            module="msr_etl",
+            job_type="ubr_individuals_import",
+            user_id=1,
+            user=self.user,
+            params={"source_type": "sctp"},
+        )
+
+    @patch("msr_etl.job_access.require_individual_source_access")
+    def test_job_owner_access_is_revalidated_from_persisted_source(
+        self,
+        require_access,
+    ):
+        require_job_owner_source_access(self.job)
+
+        require_access.assert_called_once_with(self.user, "sctp")
+
+    @patch("msr_etl.job_access.require_individual_source_access")
+    def test_trusted_system_job_without_owner_keeps_existing_behaviour(
+        self,
+        require_access,
+    ):
+        self.job.user_id = None
+        self.job.user = None
+
+        require_job_owner_source_access(self.job)
+
+        require_access.assert_not_called()
+
+    @patch(
+        "msr_etl.job_access.benefit_plan_access_control_enabled",
+        return_value=False,
+    )
+    @patch("msr_etl.job_access._historical_unit_sources", return_value={})
+    @patch("msr_etl.job_access.require_individual_source_access")
+    def test_feature_disabled_keeps_unresolved_historical_job_behaviour(
+        self,
+        require_access,
+        _historical_sources,
+        _feature_enabled,
+    ):
+        self.job.params = {}
+
+        require_job_owner_source_access(self.job)
+
+        require_access.assert_not_called()
+
+    @patch("msr_etl.job_access.require_individual_source_access")
+    def test_scheduled_umep_import_user_remains_trusted(
+        self,
+        require_access,
+    ):
+        self.job.params = {"source_type": "umep"}
+        self.user.username = "scheduled-importer"
+
+        with patch.object(
+            MsrEtlConfig,
+            "sink_import_username",
+            "scheduled-importer",
+        ):
+            require_job_owner_source_access(self.job)
+
+        require_access.assert_not_called()
+
+    @patch("msr_etl.job_access.require_individual_source_access")
+    def test_location_job_is_not_subject_to_individual_source_gate(
+        self,
+        require_access,
+    ):
+        self.job.job_type = "ubr_locations_import"
+
+        require_job_owner_source_access(self.job)
+
+        require_access.assert_not_called()
+
+    @patch("msr_etl.jobs.UBRIndividualService")
+    @patch(
+        "msr_etl.jobs.require_job_owner_source_access",
+        side_effect=PermissionDenied("Benefit Plan access is required."),
+    )
+    def test_revoked_access_stops_before_source_construction(
+        self,
+        require_access,
+        service,
+    ):
+        reporter = MagicMock()
+        reporter.job = self.job
+
+        with self.assertRaises(PermissionDenied):
+            run_ubr_individuals_import(reporter, source_type="sctp")
+
+        require_access.assert_called_once_with(self.job, "sctp")
+        service.assert_not_called()
+
+
+class BackgroundJobRevocationTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = create_test_technical_user(
+            username="group2-background-owner"
+        )
+
+    def _job(self, **kwargs):
+        defaults = {
+            "module": "msr_etl",
+            "job_type": "ubr_individuals_import",
+            "task": "msr_etl.jobs.run_ubr_individuals_import",
+            "user": self.user,
+            "params": {"source_type": "sctp"},
+        }
+        defaults.update(kwargs)
+        return AsyncJob.objects.create(**defaults)
+
+    @patch("msr_etl.jobs.UBRIndividualService")
+    @patch(
+        "msr_etl.jobs.require_job_owner_source_access",
+        side_effect=PermissionDenied("Benefit Plan access is required."),
+    )
+    def test_revoked_job_fails_without_importing_records(
+        self,
+        _require_access,
+        service,
+    ):
+        job = self._job(status=AsyncJob.Status.QUEUED)
+
+        execute_async_job(str(job.id))
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, AsyncJob.Status.FAILED)
+        self.assertIn("Benefit Plan access", job.error)
+        service.assert_not_called()
+        self.assertFalse(
+            MsrEtlSyncUnit.objects.filter(job_uuid=job.id).exists()
+        )
+
+    @patch("msr_etl.scheduled_tasks.sync_staged_units")
+    @patch("msr_etl.scheduled_tasks.requeue_retryable_failed_units")
+    @patch(
+        "msr_etl.scheduled_tasks.require_job_owner_source_access",
+        side_effect=PermissionDenied("Benefit Plan access is required."),
+    )
+    def test_orphan_recovery_stops_revoked_job_without_retrying(
+        self,
+        require_access,
+        requeue,
+        sync,
+    ):
+        job = self._job(
+            status=AsyncJob.Status.RUNNING,
+            total=1,
+            processed=0,
+        )
+        unit = MsrEtlSyncUnit.objects.create(
+            job_uuid=job.id,
+            source_type="sctp",
+            kind=MsrEtlSyncUnit.Kind.INDIVIDUAL,
+            unit_type=MsrEtlSyncUnit.UnitType.DISTRICT,
+            unit_code="101",
+            stage_status=MsrEtlSyncUnit.Status.STAGED,
+            sync_status=MsrEtlSyncUnit.Status.FAILED,
+            attempts=1,
+        )
+        AsyncJob.objects.filter(id=job.id).update(
+            updated_at=timezone.now() - timedelta(minutes=15)
+        )
+
+        sweep_sync_units()
+        sweep_sync_units()
+
+        job.refresh_from_db()
+        unit.refresh_from_db()
+        self.assertEqual(job.status, AsyncJob.Status.FAILED)
+        self.assertIn("Benefit Plan access", job.error)
+        self.assertEqual(unit.sync_status, MsrEtlSyncUnit.Status.FAILED)
+        self.assertEqual(require_access.call_count, 1)
+        requeue.assert_not_called()
+        sync.assert_not_called()

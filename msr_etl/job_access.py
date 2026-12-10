@@ -6,10 +6,12 @@ from django.apps import apps
 from django.core.exceptions import PermissionDenied
 from django.db.models import Q
 
+from msr_etl.apps import MsrEtlConfig
 from msr_etl.models import MsrEtlSyncUnit
 from msr_etl.source_access import (
     benefit_plan_access_control_enabled,
     can_access_individual_source,
+    require_individual_source_access,
 )
 
 
@@ -52,6 +54,40 @@ def _historical_unit_sources(job_ids):
         for job_uuid, source_types in sources.items()
         if len(source_types) == 1
     }
+
+
+def _trusted_system_job(job):
+    """Keep unowned and configured import-account jobs trusted."""
+    if not job.user_id:
+        return True
+    import_username = MsrEtlConfig.sink_import_username
+    return bool(
+        import_username
+        and getattr(job.user, "username", None) == import_username
+    )
+
+
+def require_job_owner_source_access(job, source_type=None):
+    """Revalidate an individual import against its owner's current access."""
+    if job.module != MODULE or job.job_type != INDIVIDUAL_IMPORT_JOB_TYPE:
+        return None
+
+    source_type = _metadata_source({"source_type": source_type})
+    if source_type is None:
+        source_type = _metadata_source(job.params)
+    if source_type is None:
+        source_type = _historical_unit_sources([job.id]).get(job.id)
+
+    if (
+        _trusted_system_job(job)
+        or not benefit_plan_access_control_enabled()
+    ):
+        return source_type
+    if source_type is None:
+        raise PermissionDenied(
+            "Individual import source cannot be authorized."
+        )
+    return require_individual_source_access(job.user, source_type)
 
 
 def _persisted_source_values(queryset):

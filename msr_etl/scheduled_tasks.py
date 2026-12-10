@@ -2,11 +2,13 @@ import logging
 from datetime import timedelta
 
 from apscheduler.triggers.interval import IntervalTrigger
+from django.core.exceptions import PermissionDenied
 from django.utils import timezone
 
 from core.models import AsyncJob
 from core.services import ProgressReporter
 from msr_etl.apps import MsrEtlConfig
+from msr_etl.job_access import require_job_owner_source_access
 from msr_etl.kobo_runs import check_location_choices, start_scheduled_kobo_imports
 from msr_etl.models import MsrEtlSyncUnit
 from msr_etl.staging import (
@@ -62,12 +64,30 @@ def schedule_tasks(scheduler):
 def sweep_sync_units():
     # Crash recovery only - a live run now retries and closes itself
     # (jobs.py's _finish), so this only matters if the worker died mid-run.
-    stale_job_uuids = _stale_job_uuids()
+    stale_job_uuids = _authorized_orphan_job_uuids(_stale_job_uuids())
     for job_uuid in stale_job_uuids:
         requeue_retryable_failed_units(job_uuid)
     _sync_orphaned_units(stale_job_uuids)
     _close_completed_jobs()
     _fail_stale_jobs()
+
+
+def _authorized_orphan_job_uuids(stale_job_uuids):
+    authorized = set()
+    jobs = AsyncJob.objects.filter(id__in=stale_job_uuids)
+    for job in jobs:
+        try:
+            require_job_owner_source_access(job)
+        except PermissionDenied as exc:
+            logger.warning(
+                "Stopping orphaned import job %s after access revocation: %s",
+                job.id,
+                exc,
+            )
+            ProgressReporter(job).fail(exc)
+        else:
+            authorized.add(job.id)
+    return authorized
 
 
 def _stale_job_uuids():
