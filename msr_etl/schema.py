@@ -44,12 +44,8 @@ from msr_etl.utils import (
     MSR_ETL_CLASS
 )
 from msr_etl.job_access import (
-    install_async_job_visibility_filter,
     require_visible_job,
 )
-
-
-install_async_job_visibility_filter()
 
 
 def _source_type_options(source_types, kind):
