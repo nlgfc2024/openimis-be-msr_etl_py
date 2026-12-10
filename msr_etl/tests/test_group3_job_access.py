@@ -27,6 +27,13 @@ class Group3JobAccessTest(TestCase):
         )
 
     def setUp(self):
+        schema_enabled_patcher = patch(
+            "msr_etl.schema.benefit_plan_access_control_enabled",
+            return_value=True,
+        )
+        schema_enabled_patcher.start()
+        self.addCleanup(schema_enabled_patcher.stop)
+
         enabled_patcher = patch(
             "msr_etl.job_access.benefit_plan_access_control_enabled",
             return_value=True,
