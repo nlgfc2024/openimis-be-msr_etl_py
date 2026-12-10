@@ -135,6 +135,11 @@ def filter_visible_async_jobs(queryset, user):
     )
 
 
+def filter_visible_async_jobs_for_info(queryset, info):
+    """Core AsyncJob visibility-hook adapter."""
+    return filter_visible_async_jobs(queryset, info.context.user)
+
+
 def require_visible_job(info, job_uuid):
     """Resolve a UUID through both core and Benefit Plan job boundaries."""
     from core.models import AsyncJob
@@ -146,20 +151,3 @@ def require_visible_job(info, job_uuid):
     if job is None:
         raise PermissionDenied("Background job is not accessible.")
     return job
-
-
-def install_async_job_visibility_filter():
-    """Extend core's shared job type with MSR source authorization."""
-    from core.schema import AsyncJobGQLType
-
-    if getattr(AsyncJobGQLType, "_msr_etl_source_filter", False):
-        return
-
-    core_get_queryset = AsyncJobGQLType.get_queryset
-
-    def get_queryset(cls, queryset, info):
-        queryset = core_get_queryset(queryset, info)
-        return filter_visible_async_jobs(queryset, info.context.user)
-
-    AsyncJobGQLType.get_queryset = classmethod(get_queryset)
-    AsyncJobGQLType._msr_etl_source_filter = True

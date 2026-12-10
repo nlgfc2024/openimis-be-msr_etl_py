@@ -7,8 +7,10 @@ from django.test import SimpleTestCase, TestCase
 from core.models import AsyncJob
 from core.schema import AsyncJobGQLType
 from core.test_helpers import create_test_technical_user
+from msr_etl.apps import MsrEtlConfig
 from msr_etl.job_access import (
     filter_visible_async_jobs,
+    filter_visible_async_jobs_for_info,
     has_all_benefit_plans_access,
     require_visible_job,
 )
@@ -79,6 +81,24 @@ class Group3JobAccessTest(TestCase):
         )
 
         self.assertEqual(list(history), [allowed])
+
+    def test_core_visibility_hook_filters_once_after_core_scope(self):
+        allowed = self._job(params={"source_type": "sctp"})
+        self._job(params={"source_type": "pwp"})
+
+        with patch(
+            "msr_etl.job_access.filter_visible_async_jobs_for_info",
+            wraps=filter_visible_async_jobs_for_info,
+        ) as visibility_filter:
+            MsrEtlConfig._register_async_job_visibility_filter()
+            history = AsyncJobGQLType.get_queryset(
+                AsyncJob.objects.all(),
+                self._info(),
+            )
+
+        self.addCleanup(MsrEtlConfig._register_async_job_visibility_filter)
+        self.assertEqual(list(history), [allowed])
+        visibility_filter.assert_called_once()
 
     def test_direct_uuid_cannot_bypass_source_authorization(self):
         denied = self._job(params={"source_type": "pwp"})
