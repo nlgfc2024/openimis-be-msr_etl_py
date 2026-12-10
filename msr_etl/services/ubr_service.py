@@ -47,6 +47,7 @@ class UBRIndividualService(MsrETLService):
                  excluded_programme_codes: list = None,
                  household_head_gender: int = None,
                  upload_id: str = None,
+                 benefit_plan: str = None,
                  source: DataSource = None,
                  adapter: DataAdapter = None,
                  sink: DataSink = None):
@@ -90,6 +91,7 @@ class UBRIndividualService(MsrETLService):
                     "excluded_programme_codes": excluded_programme_codes,
                     "household_head_gender": household_head_gender,
                     "upload_id": upload_id,
+                    "benefit_plan": benefit_plan,
                 },
             ),
             adapter=adapter or adapter_cls(source_type=resolved_source_type),

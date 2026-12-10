@@ -26,9 +26,9 @@ PWP_CONFIG = {
 }
 
 
-def _member(ubr_id, role="SON", recipient=None, status="VERIFIED"):
+def _member(ubr_id, role="SON", recipient=None, status="VERIFIED", membership=None):
     return {"node": {
-        "role": role, "recipientType": recipient, "jsonExt": {},
+        "role": role, "recipientType": recipient, "jsonExt": json.dumps(membership or {}),
         "individual": {
             "uuid": f"ind-{ubr_id}", "firstName": f"First{ubr_id}", "lastName": "Last", "dob": "1990-01-01",
             "jsonExt": json.dumps({"ubr_id": ubr_id, "validation_status": status, "gender": "Female", "national_id": f"N{ubr_id}"}),
@@ -156,6 +156,53 @@ class OpenimisConnectorTestCase(SimpleTestCase):
 
         self.assertEqual(len(self._source().fetch_unit(self._ta_unit())), 2)
 
+    def test_phase_and_primary_recipient_scope_the_remote_query(self):
+        MsrEtlConfig.sources["pwp"]["primary_recipient_only"] = True
+        self.post.side_effect = [LOCATION_FOUND, _page([], False)]
+
+        self._source(benefit_plan="phase-uuid").fetch_unit(self._ta_unit())
+
+        variables = self.post.call_args_list[1].kwargs["json"]["variables"]
+        self.assertEqual((variables["benefitPlanId"], variables["primaryRecipientOnly"]), ("phase-uuid", True))
+
+    def test_without_phase_or_primary_recipient_the_query_is_unscoped(self):
+        self.post.side_effect = [LOCATION_FOUND, _page([], False)]
+
+        self._source().fetch_unit(self._ta_unit())
+
+        variables = self.post.call_args_list[1].kwargs["json"]["variables"]
+        self.assertEqual((variables["benefitPlanId"], variables["primaryRecipientOnly"]), (None, False))
+
+    def test_membership_filters_keep_only_matching_memberships(self):
+        MsrEtlConfig.sources["pwp"]["membership_filters"] = {"primary_worker": True}
+        self.post.side_effect = [
+            LOCATION_FOUND,
+            _page([_household("H1", [_member(1, "HEAD"), _member(2, membership={"primary_worker": True})])], False),
+        ]
+
+        rows = self._source().fetch_unit(self._ta_unit())
+
+        self.assertEqual([r["individual"]["jsonExt"]["ubr_id"] for r in rows], [2])
+        self.assertEqual(rows[0]["membership"]["jsonExt"], {"primary_worker": True})
+
+    def test_filter_options_list_remote_benefit_plans(self):
+        self.post.side_effect = [_response({"benefitPlan": {"edges": [
+            {"node": {"uuid": "p2", "code": "PH2", "name": "Phase 2"}},
+            {"node": {"uuid": "p1", "code": "PH1", "name": None}},
+        ]}})]
+
+        options = OpenimisHouseholdSource.filter_options(
+            "pwp", {"name": "benefit_plan", "options_from": "benefit_plans"}, auth_provider=self.auth,
+        )
+
+        self.assertEqual(options, [{"value": "p2", "label": "PH2 - Phase 2"}, {"value": "p1", "label": "PH1"}])
+        self.assertIn("benefitPlan(isDeleted: false", self.post.call_args.kwargs["json"]["query"])
+
+    def test_filter_options_reject_an_unknown_list(self):
+        with self.assertRaises(OpenimisHouseholdSource.Error):
+            OpenimisHouseholdSource.filter_options("pwp", {"name": "x", "options_from": "projects"}, auth_provider=self.auth)
+        self.post.assert_not_called()
+
     def test_page_size_is_capped_at_the_relay_limit(self):
         MsrEtlConfig.sources["pwp"]["page_size"] = 500
         self.post.side_effect = [LOCATION_FOUND, _page([], False)]
@@ -282,8 +329,19 @@ class OpenimisRegistryAndServiceTestCase(SimpleTestCase):
 
         self.assertIsInstance(service.source, OpenimisHouseholdSource)
         self.assertEqual((service.source.district, service.source.ta), ("105", "10501"))
+        self.assertIsNone(service.source.benefit_plan)
         self.assertIsInstance(service.adapter, OpenimisHouseholdAdapter)
         mock_auth.assert_called_once_with(source_type="pwp")
+
+    @patch("msr_etl.sources.openimis_source.get_auth_provider")
+    def test_service_passes_the_chosen_phase(self, _auth):
+        from msr_etl.services import UBRIndividualService
+
+        service = UBRIndividualService(
+            MagicMock(), source_type="pwp", district="105", benefit_plan="phase-uuid", sink=MagicMock(),
+        )
+
+        self.assertEqual(service.source.benefit_plan, "phase-uuid")
 
 
 class SourceFilterSupportTestCase(SimpleTestCase):

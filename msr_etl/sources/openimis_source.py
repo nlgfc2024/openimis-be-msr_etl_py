@@ -34,8 +34,10 @@ query($code: String!, $type: String!) {
 """
 
 HOUSEHOLDS_QUERY = """
-query($first: Int!, $after: String, $location: String!, $level: Int!, $filters: [String]) {
-  group(first: $first, after: $after, parentLocation: $location, parentLocationLevel: $level, customFilters: $filters, isDeleted: false) {
+query($first: Int!, $after: String, $location: String!, $level: Int!, $filters: [String],
+      $benefitPlanId: String, $primaryRecipientOnly: Boolean) {
+  group(first: $first, after: $after, parentLocation: $location, parentLocationLevel: $level, customFilters: $filters,
+        benefitPlanId: $benefitPlanId, primaryRecipientOnly: $primaryRecipientOnly, isDeleted: false) {
     pageInfo { hasNextPage endCursor }
     edges { node {
       code jsonExt location { code name }
@@ -47,6 +49,16 @@ query($first: Int!, $after: String, $location: String!, $level: Int!, $filters: 
   }
 }
 """
+
+
+BENEFIT_PLANS_QUERY = """
+query {
+  benefitPlan(isDeleted: false, first: 100, orderBy: ["-dateValidFrom"]) { edges { node { uuid code name } } }
+}
+"""
+
+# Remote lists a source_select filter field can take its options from (its options_from)
+OPTION_LISTS = ("benefit_plans",)
 
 
 def _json(value):
@@ -72,18 +84,36 @@ class OpenimisHouseholdSource(StagedDataSource):
         ta: str = None,
         gvh: str = None,
         village: str = None,
+        benefit_plan: str = None,
         auth_provider: AuthProvider = None,
     ):
         super().__init__()
         if not district:
             raise self.Error("district is required")
-        self.source_type = source_type
+        self._connect(source_type, auth_provider)
         self.district = district
         self.ta = ta
         self.gvh = gvh
         self.village = village
+        self.benefit_plan = benefit_plan
+
+    def _connect(self, source_type, auth_provider=None):
+        self.source_type = source_type
         self.auth_provider = auth_provider or get_auth_provider(source_type=source_type)
         self._session = None
+
+    @classmethod
+    def filter_options(cls, source_type, field, auth_provider=None):
+        """Options for a source_select filter field, read from the remote list named by its options_from."""
+        if field.get("options_from") not in OPTION_LISTS:
+            raise cls.Error(f"Filter '{field.get('name')}' has no options_from this source can list")
+        remote = cls.__new__(cls)
+        remote._connect(source_type, auth_provider)
+        edges = remote._graphql(BENEFIT_PLANS_QUERY, {})["benefitPlan"]["edges"]
+        return [
+            {"value": node["uuid"], "label": " - ".join(part for part in (node.get("code"), node.get("name")) if part)}
+            for node in (edge["node"] for edge in edges)
+        ]
 
     def pull(self):
         for unit in self.enumerate_units():
@@ -117,6 +147,8 @@ class OpenimisHouseholdSource(StagedDataSource):
                 "location": location_uuid,
                 "level": _LOCATION_LEVELS[unit["location_type"]],
                 "filters": self._config().get("household_filters") or [],
+                "benefitPlanId": self.benefit_plan,
+                "primaryRecipientOnly": bool(self._config().get("primary_recipient_only")),
             })["group"]
             for edge in page["edges"]:
                 rows.extend(self._member_rows(edge["node"]))
@@ -143,19 +175,23 @@ class OpenimisHouseholdSource(StagedDataSource):
         household = {**household, "jsonExt": _json(household.get("jsonExt"))}
         memberships = household.pop("groupindividuals", None) or {}
         member_filters = self._config().get("member_filters") or {}
+        membership_filters = self._config().get("membership_filters") or {}
         rows = []
         for edge in memberships.get("edges") or []:
             membership = edge["node"]
             individual = {**(membership.get("individual") or {})}
             individual["jsonExt"] = _json(individual.get("jsonExt"))
+            membership_json_ext = _json(membership.get("jsonExt"))
             if any(individual["jsonExt"].get(key) != value for key, value in member_filters.items()):
+                continue
+            if any(membership_json_ext.get(key) != value for key, value in membership_filters.items()):
                 continue
             rows.append({
                 "household": household,
                 "membership": {
                     "role": membership.get("role"),
                     "recipientType": membership.get("recipientType"),
-                    "jsonExt": _json(membership.get("jsonExt")),
+                    "jsonExt": membership_json_ext,
                 },
                 "individual": individual,
             })
