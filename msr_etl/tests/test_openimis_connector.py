@@ -304,6 +304,19 @@ class OpenimisHouseholdAdapterTestCase(SimpleTestCase):
     def test_skips_members_without_ubr_id(self):
         self.assertEqual(OpenimisHouseholdAdapter("pwp").transform([self._row(ubr_id=None)]), [])
 
+    def test_without_households_rows_have_no_group_code_and_keep_household_fields(self):
+        original = MsrEtlConfig.sources
+        self.addCleanup(setattr, MsrEtlConfig, "sources", original)
+        MsrEtlConfig.sources = {"pwp": {**PWP_CONFIG, "create_households": False}}
+
+        (row,) = OpenimisHouseholdAdapter("pwp").transform([self._row(role="HEAD", recipient="PRIMARY")])
+
+        self.assertEqual(row["group_code"], "")
+        self.assertEqual((row["individual_role"], row["recipient_info"]), ("", None))
+        self.assertEqual(row["form_number"], "F1")
+        self.assertEqual(row["household_wealth_quintile"], "Poorest")
+        self.assertEqual(row["ubr_id"], 1)
+
     def test_rejects_none(self):
         with self.assertRaises(OpenimisHouseholdAdapter.Error):
             OpenimisHouseholdAdapter("pwp").transform(None)
