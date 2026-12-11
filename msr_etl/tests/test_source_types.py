@@ -26,3 +26,13 @@ class SourceTypeOptionsTestCase(SimpleTestCase):
         (option,) = _source_type_options(["sctp"], "individual")
 
         self.assertEqual(option.source_name, "Ultra-Poor Graduation (UPG)")
+
+    def test_connector_names_how_the_source_is_read(self):
+        self.assertEqual([option.connector for option in _source_type_options(["pwp", "sctp"], "individual")],
+                         ["openimis_gql", "msr_form_numbers"])
+
+    def test_ubr_without_a_connector_is_the_msr_api(self):
+        with patch.object(MsrEtlConfig, "sources", {**SOURCES, "ubr": {}}):
+            (option,) = _source_type_options(["ubr"], "individual")
+
+        self.assertEqual(option.connector, "msr_api")
