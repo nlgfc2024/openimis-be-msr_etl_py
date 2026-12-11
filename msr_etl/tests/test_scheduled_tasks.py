@@ -33,6 +33,13 @@ class SweepSyncUnitsTestCase(TestCase):
     def setUpTestData(cls):
         cls.user = create_test_interactive_user(username="sweep_tester")
 
+    def setUp(self):
+        access_patcher = patch(
+            "msr_etl.scheduled_tasks.require_job_owner_source_access"
+        )
+        access_patcher.start()
+        self.addCleanup(access_patcher.stop)
+
     def _create_job(self, idle_minutes_ago=None, **kwargs):
         defaults = dict(module="msr_etl", job_type="ubr_individuals_import", task="x.y", user=self.user)
         defaults.update(kwargs)
