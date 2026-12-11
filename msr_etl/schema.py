@@ -29,8 +29,8 @@ from msr_etl.gql_mutations import (
     ScheduleMsrUbrLocationsImportMutation,
 )
 from msr_etl.source_registry import (
-    DEFAULT_SOURCE_TYPE, list_individual_source_types, list_location_source_types, resolve_individual_source,
-    source_enabled,
+    DEFAULT_SOURCE_TYPE, get_connector, list_individual_source_types, list_location_source_types,
+    resolve_individual_source, source_enabled,
 )
 from msr_etl.source_access import (
     benefit_plan_access_control_enabled,
@@ -59,6 +59,7 @@ def _source_type_options(source_types, kind):
             value=source_type,
             label=config.get("display_name") or None,
             source_name=config.get("source_name") or config.get("display_name") or None,
+            connector=get_connector(source_type),
             filter_schema=(config.get("filter_schema") or {}).get(kind) or [],
         )
 
