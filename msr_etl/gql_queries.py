@@ -15,6 +15,8 @@ class MsrEtlSourceTypeGQLType(graphene.ObjectType):
     # label names the programme (display_name); source_name the system the data comes from, for messages
     label = graphene.String()
     source_name = graphene.String()
+    # How the source is read (e.g. kobo), so the UI can show connector-specific screens
+    connector = graphene.String()
     filter_schema = GenericScalar()
 
 

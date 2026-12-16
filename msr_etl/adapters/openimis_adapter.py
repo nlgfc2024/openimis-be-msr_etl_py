@@ -4,6 +4,7 @@ from typing import Any, Iterable
 
 from individual.data_source import DATA_SOURCE_FIELD
 from msr_etl.adapters.base import DataAdapter
+from msr_etl.apps import MsrEtlConfig
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,8 @@ class OpenimisHouseholdAdapter(DataAdapter):
 
         data = list(data)
         extra_keys = self._extra_individual_keys(data)
+        # Without a group code the import creates no household; the household's fields stay on the individual
+        create_households = MsrEtlConfig.get_source_config(self.source_type).get("create_households", True)
         result = []
         for row in data:
             individual = row.get("individual") or {}
@@ -47,7 +50,7 @@ class OpenimisHouseholdAdapter(DataAdapter):
             location = individual.get("location") or household.get("location") or {}
             group_code = household.get("code")
             result.append({
-                "group_code": group_code,
+                "group_code": group_code if create_households else "",
                 "form_number": household_ext.get("form_number") or group_code,
                 "first_name": individual.get("firstName"),
                 "last_name": individual.get("lastName"),
@@ -55,8 +58,8 @@ class OpenimisHouseholdAdapter(DataAdapter):
                 "location_name": location.get("name"),
                 "location_code": location.get("code"),
                 # Primary recipients who aren't the head have no role on the remote membership.
-                "individual_role": (membership.get("role") or "").upper(),
-                "recipient_info": _RECIPIENT_INFO.get(membership.get("recipientType")),
+                "individual_role": (membership.get("role") or "").upper() if create_households else "",
+                "recipient_info": _RECIPIENT_INFO.get(membership.get("recipientType")) if create_households else None,
                 **{key: individual_ext.get(key) for key in _INDIVIDUAL_KEYS},
                 **{key: self._file_value(individual, key, individual_ext.get(key)) for key in extra_keys},
                 **{key: household_ext.get(key) for key in _HOUSEHOLD_KEYS},

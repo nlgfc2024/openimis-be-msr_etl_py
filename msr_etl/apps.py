@@ -149,7 +149,20 @@ class MsrEtlConfig(AppConfig):
         from core.models import ModuleConfiguration
         cfg = ModuleConfiguration.get_or_default(self.name, DEFAULT_CONFIG)
         self._load_config(cfg)
+        self._register_async_job_visibility_filter()
         self._share_location_code_history()
+
+    @staticmethod
+    def _register_async_job_visibility_filter():
+        from core.async_job_visibility import (
+            register_async_job_visibility_filter,
+        )
+        from msr_etl.job_access import filter_visible_async_jobs_for_info
+
+        register_async_job_visibility_filter(
+            filter_visible_async_jobs_for_info,
+            dispatch_uid="msr_etl.async_job_visibility",
+        )
 
     @staticmethod
     def _share_location_code_history():

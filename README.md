@@ -178,6 +178,7 @@ Source config on the importing instance:
 | `member_filters` | Exact matches on each member's `json_ext`; `{}` keeps every member of a selected household |
 | `membership_filters` | Exact matches on each member's household membership `json_ext` (e.g. `{"primary_worker": true}` keeps only the primary worker); `{}` (default) keeps every member |
 | `primary_recipient_only` | Passed to the remote `group` query as `primaryRecipientOnly`. With a phase chosen, the remote returns only verified households that are ACTIVE beneficiaries of it. Default `false` |
+| `create_households` | `false` imports members as individuals only: no group code is sent, so no household is created, and the household's form number and fields stay on each individual (e.g. RMEP, which enrols PWP's primary workers as individuals). Default `true` |
 | `page_size` | Households per request, capped at 100 (openIMIS `RELAY_CONNECTION_MAX_LIMIT`) |
 
 Each member brings the fields above plus **any other field of the remote individual's `json_ext` that the local `individual_schema` declares**, so a new remote field (e.g. PWP's `business_type`) comes through once it is added to the importing instance's `individual_schema`, with no code change. Undeclared fields are skipped and logged, because the import rejects columns the schema doesn't declare. Household fields stay a fixed list: a household's `json_ext` is copied from its head.
