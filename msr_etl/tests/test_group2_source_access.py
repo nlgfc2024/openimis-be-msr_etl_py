@@ -332,6 +332,13 @@ class BackgroundJobOwnerAccessTest(SimpleTestCase):
             user=self.user,
             params={"source_type": "sctp"},
         )
+        # CI runs with the access switch off; turn it on so each test reaches the source check
+        access_switch = patch(
+            "msr_etl.job_access.benefit_plan_access_control_enabled",
+            return_value=True,
+        )
+        access_switch.start()
+        self.addCleanup(access_switch.stop)
 
     @patch("msr_etl.job_access.require_individual_source_access")
     def test_job_owner_access_is_revalidated_from_persisted_source(
